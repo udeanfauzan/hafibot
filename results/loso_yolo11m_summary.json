@@ -1,0 +1,426 @@
+{
+  "date": "2026-11-22",
+  "method": "leave-one-subject-out",
+  "protocol": "4-fold Leave-One-Subject-Out (S01-S04); smallest remaining subject as validation; validation-only safety-first video-max threshold calibration; offline classifier evaluation without runtime posture gating",
+  "feature_pipeline": "legacy_v1",
+  "augmentation_profile": "legacy_v1",
+  "rnn_type": "LSTM",
+  "feature_root": "data/processed_yolo11m",
+  "extractors": {
+    "old": "yolo11m-pose",
+    "new_july": "yolo11m-pose",
+    "new_aug": "yolo11m-pose"
+  },
+  "subject_metadata_sha256": "58cb0dfa5e6ea7e74e0d195f161688b1500395a522573a8547021dc5c0ee86bf",
+  "subjects": [
+    "S01",
+    "S02",
+    "S03",
+    "S04"
+  ],
+  "subject_video_counts": {
+    "S01": 160,
+    "S02": 60,
+    "S03": 60,
+    "S04": 52
+  },
+  "total_videos": 332,
+  "validation_policy": "smallest remaining subject; maximizes training video count",
+  "elapsed_sec": 673.0068733692169,
+  "detailed_report": "results/logs/loso_yolo11m/loso_results.json",
+  "artifacts": {
+    "active_model": "models/best_model.pt",
+    "active_model_sha256": "24d6d30cdfd44f152c7a1d1bd0bd4a3418ac9f0352262206dc399425b928b46f",
+    "active_scaler": "models/scaler_params.npz",
+    "active_scaler_sha256": "50a6e84ca707d4a99d7809d6bd1cd92f560456a010855dabfd30a5372e8e73f6",
+    "active_model_changed": false,
+    "fold_checkpoints_dir": "models/candidates/loso_yolo11m"
+  },
+  "folds": [
+    {
+      "fold": 1,
+      "train_subjects": [
+        "S02",
+        "S03"
+      ],
+      "validation_subject": "S04",
+      "test_subject": "S01",
+      "train_videos": 120,
+      "validation_videos": 52,
+      "test_videos": 160,
+      "train_windows": 1449,
+      "validation_windows": 685,
+      "test_windows": 2076,
+      "best_epoch": 8,
+      "best_val_loss": 0.16405144690597145,
+      "best_val_accuracy": 0.9503649635036496,
+      "threshold_calibration": {
+        "threshold": 0.88,
+        "tn": 39,
+        "fp": 2,
+        "fn": 0,
+        "tp": 11,
+        "precision": 0.8461538461538461,
+        "recall": 1.0,
+        "f1": 0.9166666666666666,
+        "balanced_accuracy": 0.975609756097561
+      },
+      "window_level": {
+        "accuracy": 0.7760115606936416,
+        "fall_precision": 0.8795180722891566,
+        "fall_recall": 0.2470389170896785,
+        "fall_f1": 0.3857331571994716,
+        "confusion_matrix": [
+          [
+            1465,
+            20
+          ],
+          [
+            445,
+            146
+          ]
+        ]
+      },
+      "event_level": {
+        "accuracy": 0.7125,
+        "fall_precision": 0.8,
+        "fall_recall": 0.417910447761194,
+        "fall_f1": 0.5490196078431373,
+        "confusion_matrix": [
+          [
+            86,
+            7
+          ],
+          [
+            39,
+            28
+          ]
+        ]
+      },
+      "fn_by_source": {
+        "new_aug": 6,
+        "new_july": 18,
+        "old": 15
+      },
+      "fp_by_source": {
+        "new_aug": 1,
+        "new_july": 4,
+        "old": 2
+      }
+    },
+    {
+      "fold": 2,
+      "train_subjects": [
+        "S01",
+        "S03"
+      ],
+      "validation_subject": "S04",
+      "test_subject": "S02",
+      "train_videos": 220,
+      "validation_videos": 52,
+      "test_videos": 60,
+      "train_windows": 2847,
+      "validation_windows": 685,
+      "test_windows": 678,
+      "best_epoch": 10,
+      "best_val_loss": 0.16312089073777633,
+      "best_val_accuracy": 0.948905109489051,
+      "threshold_calibration": {
+        "threshold": 0.98,
+        "tn": 39,
+        "fp": 2,
+        "fn": 0,
+        "tp": 11,
+        "precision": 0.8461538461538461,
+        "recall": 1.0,
+        "f1": 0.9166666666666666,
+        "balanced_accuracy": 0.975609756097561
+      },
+      "window_level": {
+        "accuracy": 0.7861356932153393,
+        "fall_precision": 1.0,
+        "fall_recall": 0.4268774703557312,
+        "fall_f1": 0.5983379501385041,
+        "confusion_matrix": [
+          [
+            425,
+            0
+          ],
+          [
+            145,
+            108
+          ]
+        ]
+      },
+      "event_level": {
+        "accuracy": 0.8666666666666667,
+        "fall_precision": 0.9615384615384616,
+        "fall_recall": 0.78125,
+        "fall_f1": 0.8620689655172413,
+        "confusion_matrix": [
+          [
+            27,
+            1
+          ],
+          [
+            7,
+            25
+          ]
+        ]
+      },
+      "fn_by_source": {
+        "old": 7
+      },
+      "fp_by_source": {
+        "old": 1
+      }
+    },
+    {
+      "fold": 3,
+      "train_subjects": [
+        "S01",
+        "S02"
+      ],
+      "validation_subject": "S04",
+      "test_subject": "S03",
+      "train_videos": 220,
+      "validation_videos": 52,
+      "test_videos": 60,
+      "train_windows": 2754,
+      "validation_windows": 685,
+      "test_windows": 771,
+      "best_epoch": 16,
+      "best_val_loss": 0.17127188117019015,
+      "best_val_accuracy": 0.9532846715328467,
+      "threshold_calibration": {
+        "threshold": 0.99,
+        "tn": 40,
+        "fp": 1,
+        "fn": 0,
+        "tp": 11,
+        "precision": 0.9166666666666666,
+        "recall": 1.0,
+        "f1": 0.9565217391304348,
+        "balanced_accuracy": 0.9878048780487805
+      },
+      "window_level": {
+        "accuracy": 0.8949416342412452,
+        "fall_precision": 0.7784090909090909,
+        "fall_recall": 0.7653631284916201,
+        "fall_f1": 0.7718309859154929,
+        "confusion_matrix": [
+          [
+            553,
+            39
+          ],
+          [
+            42,
+            137
+          ]
+        ]
+      },
+      "event_level": {
+        "accuracy": 0.9,
+        "fall_precision": 0.75,
+        "fall_recall": 1.0,
+        "fall_f1": 0.8571428571428571,
+        "confusion_matrix": [
+          [
+            36,
+            6
+          ],
+          [
+            0,
+            18
+          ]
+        ]
+      },
+      "fn_by_source": {},
+      "fp_by_source": {
+        "old": 6
+      }
+    },
+    {
+      "fold": 4,
+      "train_subjects": [
+        "S01",
+        "S03"
+      ],
+      "validation_subject": "S02",
+      "test_subject": "S04",
+      "train_videos": 220,
+      "validation_videos": 60,
+      "test_videos": 52,
+      "train_windows": 2847,
+      "validation_windows": 678,
+      "test_windows": 685,
+      "best_epoch": 8,
+      "best_val_loss": 0.16838663673456922,
+      "best_val_accuracy": 0.9424778761061947,
+      "threshold_calibration": {
+        "threshold": 0.94,
+        "tn": 25,
+        "fp": 3,
+        "fn": 1,
+        "tp": 31,
+        "precision": 0.9117647058823529,
+        "recall": 0.96875,
+        "f1": 0.9393939393939394,
+        "balanced_accuracy": 0.9308035714285714
+      },
+      "window_level": {
+        "accuracy": 0.9226277372262773,
+        "fall_precision": 0.6929824561403509,
+        "fall_recall": 0.8144329896907216,
+        "fall_f1": 0.7488151658767772,
+        "confusion_matrix": [
+          [
+            553,
+            35
+          ],
+          [
+            18,
+            79
+          ]
+        ]
+      },
+      "event_level": {
+        "accuracy": 0.8653846153846154,
+        "fall_precision": 0.6111111111111112,
+        "fall_recall": 1.0,
+        "fall_f1": 0.7586206896551724,
+        "confusion_matrix": [
+          [
+            34,
+            7
+          ],
+          [
+            0,
+            11
+          ]
+        ]
+      },
+      "fn_by_source": {},
+      "fp_by_source": {
+        "new_aug": 1,
+        "old": 6
+      }
+    }
+  ],
+  "aggregate_window_level": {
+    "accuracy": 0.8232779097387174,
+    "fall_precision": 0.8333333333333334,
+    "fall_recall": 0.41964285714285715,
+    "fall_f1": 0.5581947743467933,
+    "confusion_matrix": [
+      [
+        2996,
+        94
+      ],
+      [
+        650,
+        470
+      ]
+    ]
+  },
+  "aggregate_event_level": {
+    "accuracy": 0.7981927710843374,
+    "fall_precision": 0.7961165048543689,
+    "fall_recall": 0.640625,
+    "fall_f1": 0.70995670995671,
+    "confusion_matrix": [
+      [
+        183,
+        21
+      ],
+      [
+        46,
+        82
+      ]
+    ]
+  },
+  "macro_event_level": {
+    "accuracy": {
+      "mean": 0.8361378205128205,
+      "std": 0.07271876320416074
+    },
+    "fall_precision": {
+      "mean": 0.7806623931623932,
+      "std": 0.1252776064876207
+    },
+    "fall_recall": {
+      "mean": 0.7997901119402985,
+      "std": 0.2378780213775859
+    },
+    "fall_f1": {
+      "mean": 0.7567130300396021,
+      "std": 0.1268130711926476
+    }
+  },
+  "per_source_event_level": {
+    "old": {
+      "videos": 191,
+      "adl_videos": 112,
+      "fall_videos": 79,
+      "accuracy": 0.806282722513089,
+      "fall_precision": 0.7916666666666666,
+      "fall_recall": 0.7215189873417721,
+      "fall_f1": 0.7549668874172185,
+      "confusion_matrix": [
+        [
+          97,
+          15
+        ],
+        [
+          22,
+          57
+        ]
+      ]
+    },
+    "new_july": {
+      "videos": 81,
+      "adl_videos": 53,
+      "fall_videos": 28,
+      "accuracy": 0.7283950617283951,
+      "fall_precision": 0.7142857142857143,
+      "fall_recall": 0.35714285714285715,
+      "fall_f1": 0.4761904761904762,
+      "confusion_matrix": [
+        [
+          49,
+          4
+        ],
+        [
+          18,
+          10
+        ]
+      ]
+    },
+    "new_aug": {
+      "videos": 60,
+      "adl_videos": 39,
+      "fall_videos": 21,
+      "accuracy": 0.8666666666666667,
+      "fall_precision": 0.8823529411764706,
+      "fall_recall": 0.7142857142857143,
+      "fall_f1": 0.7894736842105262,
+      "confusion_matrix": [
+        [
+          37,
+          2
+        ],
+        [
+          6,
+          15
+        ]
+      ]
+    }
+  },
+  "caveats": [
+    "Offline classifier video-max evaluation without runtime posture gating or temporal_v2 state machine.",
+    "Severe subject imbalance: S01 contains 160/332 (48.2%) of all videos and 100% (81/81) of new_july; holding out S01 leaves only 120 training videos and causes 39/46 (84.8%) of all event false negatives.",
+    "Validation-only threshold calibration on a single small subject (S04 has only 11 Fall videos) selects high thresholds (0.88-0.99) that reduce cross-subject recall on S01 and S02.",
+    "Process completed all 4 folds and wrote all checkpoints and JSON output, then exited with code 1 during Windows PyTorch CUDA teardown (same teardown issue noted in Section 8); artifacts were independently verified.",
+    "Not directly comparable to the legacy 2026-08-08 272-video LOSO run because pose extractor (YOLO11m vs pre-YOLO/earlier cache), timing repair, and dataset size all differ."
+  ]
+}

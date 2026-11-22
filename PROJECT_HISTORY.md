@@ -341,3 +341,44 @@ hafibot/
 ### Verification
 - Verified with unit test `test_volume_boost_ratio` in `tests/test_chatbot_integration.py` confirming the 1.30x amplitude ratio.
 - Verified test suite: `TestAudioEngine` passes completely with all assertions satisfied.
+
+---
+
+## 14. Subject-Independent LOSO Evaluation on Full 332-Video YOLO11m Dataset (November 2026)
+
+### Dataset & Protocol Updates
+- **Completed Subject Metadata (`data/subject_metadata.json`)**: Synced the complete 332-video pseudonymous subject manifest (adding all 60 `new_aug` 21 cm robot-perspective videos previously missing from the `hafibot` manifest; SHA-256 `58cb0dfa...0ee86bf`). Validated via `scripts/manage_subject_metadata.py --validate`: **332/332 assigned, 0 unassigned, 0 stale**.
+  - Per-subject breakdown: `S01` = 160 videos (93 ADL, 67 Fall: 55 `old` + 81 `new_july` + 24 `new_aug`), `S02` = 60 videos (28 ADL, 32 Fall: 60 `old`), `S03` = 60 videos (42 ADL, 18 Fall: 43 `old` + 17 `new_aug`), `S04` = 52 videos (41 ADL, 11 Fall: 33 `old` + 19 `new_aug`).
+- **Script Update (`src/train_loso.py`)**: Added optional `--feature-root` CLI argument (default `None` for backward compatibility) and recorded `feature_root`, per-source `extractors`, and `subject_metadata_sha256` into fold checkpoints and JSON output.
+- **Evaluation Setup**: 4-fold Leave-One-Subject-Out (`S01`–`S04`) on `data/processed_yolo11m` (**YOLO11m-pose**, 332 videos, 4,210 eligible stride-5 windows: 3,090 ADL + 1,120 Fall; 121 ambiguous and 78 no-pose-end skipped), `legacy_v1` features (130 inputs) and augmentation, 1D CNN-BiLSTM Attention, GTX 1650 GPU, ~673 s total runtime. Each fold selects the smallest remaining subject for validation (`S04` for Folds 1–3; `S02` for Fold 4 via tie-break) and performs **validation-only safety-first video-max threshold calibration** (0.50–0.99). This evaluates the **offline classifier** without runtime posture gating or `temporal_v2`.
+
+### Per-Fold & Aggregate Results
+
+| Fold | Test | Val | Train | Videos (Tr/Val/Te) | Best Ep | Val Thr | Event CM `[[TN,FP],[FN,TP]]` | Event Acc | Fall Prec | Fall Rec | Fall F1 |
+|---:|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|
+| 1 | S01 | S04 | S02, S03 | 120 / 52 / 160 | 8 | 0.88 | `[[86, 7], [39, 28]]` | 71.25% | 80.00% | 41.79% | 54.90% |
+| 2 | S02 | S04 | S01, S03 | 220 / 52 / 60 | 10 | 0.98 | `[[27, 1], [7, 25]]` | 86.67% | 96.15% | 78.12% | 86.21% |
+| 3 | S03 | S04 | S01, S02 | 220 / 52 / 60 | 16 | 0.99 | `[[36, 6], [0, 18]]` | 90.00% | 75.00% | 100.00% | 85.71% |
+| 4 | S04 | S02 | S01, S03 | 220 / 60 / 52 | 8 | 0.94 | `[[34, 7], [0, 11]]` | 86.54% | 61.11% | 100.00% | 75.86% |
+| **Aggregate (Micro, 332 videos)** | — | — | — | — | — | — | **`[[183, 21], [46, 82]]`** | **79.82%** | **79.61%** | **64.06%** | **71.00%** |
+| **Macro Mean ± SD (4 folds)** | — | — | — | — | — | — | — | **83.61% ± 7.27%** | **78.07% ± 12.53%** | **79.98% ± 23.79%** | **75.67% ± 12.68%** |
+
+- **Aggregate Window-Level** (4,210 windows): Accuracy **82.33%**, Fall Precision **83.33%**, Fall Recall **41.96%**, Fall F1 **55.82%**, CM `[[2996, 94], [650, 470]]`.
+- **Per-Source Event-Level Breakdown**:
+  - `old` (191 videos): `[[97, 15], [22, 57]]` — Accuracy **80.63%**, Fall Recall **72.15%**, Fall Precision **79.17%**, Fall F1 **75.50%**.
+  - `new_july` (81 videos, 100% `S01`): `[[49, 4], [18, 10]]` — Accuracy **72.84%**, Fall Recall **35.71%**, Fall Precision **71.43%**, Fall F1 **47.62%**.
+  - `new_aug` (60 videos, 21 cm perspective across `S01`/`S03`/`S04`): `[[37, 2], [6, 15]]` — Accuracy **86.67%**, Fall Recall **71.43%**, Fall Precision **88.24%**, Fall F1 **78.95%** (0 FN on `S03` and `S04`; all 6 `new_aug` FNs occurred in Fold 1 `test=S01`).
+
+### Key Findings & Caveats
+1. **Subject & Domain Concentration Drives Fold 1 Drop**: `S01` represents **48.2% (160/332)** of all videos and **100% (81/81)** of `new_july`. Holding `S01` out leaves only 120 training videos with zero `new_july` exposure, producing **39 of 46 (84.8%)** total event false negatives. On Folds 2–4 (220 training videos each), event accuracy ranges from **86.54% to 90.00%** with 78.12%–100.00% fall recall.
+2. **Single-Subject Validation Threshold Over-Tightening**: Calibrating the safety-first threshold on a single small validation subject (`S04` has only 11 Fall videos) selects high cutoffs (`0.88`–`0.99`) that suppress cross-subject recall on `S01` and `S02` (diagnostic check at threshold 0.50 recovers 60/67 Falls in Fold 1 and 30/32 in Fold 2, at the cost of higher ADL false positives).
+3. **Hard-Negative ADLs Without Posture Gating**: The 21 offline ADL false positives are dominated by floor/low-posture movements (`ADL_Berbaring_controlled`: 7, `ADL_Bangun_dari_lantai`: 4, `ADL_Plank`: 3, `ADL_Duduk_di_kursi`: 3, `ADL_Jongkok`: 2, `ADL_Berjalan`: 1, `ADL_Membungkuk`: 1).
+4. **Non-Comparability with Legacy 272-Video LOSO**: Do not directly compare percentages against the 2026-08-08 legacy 272-video LOSO run (79.41% event acc, 78.50% event fall recall), because pose extractor (`yolo11m-pose` vs pre-YOLO cache), July timing repair, and dataset composition all differ.
+5. **Process Exit & Artifact Isolation**: Fold checkpoints (`models/candidates/loso_yolo11m/test_S0{1..4}.pt`) and detailed logs (`results/logs/loso_yolo11m/loso_results.json`) are local/gitignored; tracked summary is saved in `results/loso_yolo11m_summary.json`. Like Section 8, `train_loso.py` finished all 4 folds and wrote all outputs cleanly, then exited with code 1 during Windows PyTorch CUDA teardown. Independent verification confirmed valid JSON, all 332 unique test videos evaluated once with zero subject leakage, all 4 fold checkpoints loadable with finite weights/scalers, and **active production artifacts unchanged** (`models/best_model.pt` SHA-256 `24d6d30c...b46f`, `models/scaler_params.npz` SHA-256 `50a6e84c...73f6`).
+
+### Reproduction & Verification
+- Command:
+  ```powershell
+  python src/train_loso.py --feature-root data/processed_yolo11m --checkpoint-dir models/candidates/loso_yolo11m --output results/logs/loso_yolo11m/loso_results.json
+  ```
+- Verification: `scripts/manage_subject_metadata.py --validate` passed (332/332 assigned); `pytest tests/test_subject_metadata.py` passed (**10 passed**); independent checkpoint/leakage/SHA-256 verification passed.

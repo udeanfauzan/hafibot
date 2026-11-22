@@ -46,6 +46,8 @@ from src.config import (
     HYBRID_FEATURE_PIPELINE,
     AUGMENTATION_PROFILE,
     RNN_TYPE,
+    PROJECT_ROOT,
+    training_dataset_sources,
 )
 from src.dataset import FallDetectionDataset, feature_dimensions, load_all_data
 from src.event_calibration import (
@@ -138,6 +140,7 @@ def train_loso(max_epochs=NUM_EPOCHS, patience=EARLY_STOPPING_PATIENCE,
                feature_pipeline=FEATURE_PIPELINE,
                augmentation_profile=AUGMENTATION_PROFILE,
                rnn_type=RNN_TYPE,
+               feature_root=None,
                checkpoint_dir=None,
                output_path=None):
     device = torch.device(DEVICE if torch.cuda.is_available() else "cpu")
@@ -153,9 +156,34 @@ def train_loso(max_epochs=NUM_EPOCHS, patience=EARLY_STOPPING_PATIENCE,
         raise ValueError("rnn_type harus LSTM atau GRU")
     print("Recurrent architecture: {}".format(rnn_type))
 
+    resolved_feature_root = None
+    feature_root_label = "default"
+    if feature_root is not None:
+        resolved_feature_root = Path(feature_root)
+        if not resolved_feature_root.is_absolute():
+            resolved_feature_root = (PROJECT_ROOT / resolved_feature_root).resolve()
+        else:
+            resolved_feature_root = resolved_feature_root.resolve()
+        feature_root_label = (
+            str(resolved_feature_root.relative_to(PROJECT_ROOT))
+            if resolved_feature_root.is_relative_to(PROJECT_ROOT)
+            else str(resolved_feature_root)
+        )
+    sources = training_dataset_sources(resolved_feature_root)
+    source_extractors = {}
+    for source in sources:
+        meta_path = source["processed_adl_dir"].parent / "extraction_metadata.json"
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            source_extractors[source["name"]] = meta.get("extractor")
+    print("Feature root: {} | extractors: {}".format(
+        feature_root_label, source_extractors or "unknown"
+    ))
+
     default_data = load_all_data(
         return_subject_ids=True, require_subject_metadata=True,
         feature_pipeline=feature_pipeline,
+        feature_root=resolved_feature_root,
     )
     video_windows, video_labels, event_labels, video_names, subjects = default_data
     event_data = load_all_data(
@@ -164,6 +192,7 @@ def train_loso(max_epochs=NUM_EPOCHS, patience=EARLY_STOPPING_PATIENCE,
         return_subject_ids=True,
         require_subject_metadata=True,
         feature_pipeline=feature_pipeline,
+        feature_root=resolved_feature_root,
     )
     event_windows, _, event_labels_stride1, event_names, event_subjects = event_data
     if video_names != event_names or subjects != event_subjects:
@@ -370,6 +399,8 @@ def train_loso(max_epochs=NUM_EPOCHS, patience=EARLY_STOPPING_PATIENCE,
                 "feature_pipeline": feature_pipeline,
                 "augmentation_profile": augmentation_profile,
                 "rnn_type": rnn_type,
+                "feature_root": feature_root_label,
+                "extractors": source_extractors,
             },
             "data_split": {
                 "strategy": "subject",
@@ -428,6 +459,9 @@ def train_loso(max_epochs=NUM_EPOCHS, patience=EARLY_STOPPING_PATIENCE,
         "feature_pipeline": feature_pipeline,
         "augmentation_profile": augmentation_profile,
         "rnn_type": rnn_type,
+        "feature_root": feature_root_label,
+        "extractors": source_extractors,
+        "subject_metadata_sha256": file_sha256(SUBJECT_METADATA_PATH),
         "subjects": all_subjects,
         "validation_policy": (
             "smallest remaining subject; maximizes training video count"
@@ -478,6 +512,10 @@ def main():
     parser.add_argument(
         "--rnn-type", choices=["LSTM", "GRU"], default=RNN_TYPE.upper()
     )
+    parser.add_argument(
+        "--feature-root", type=Path, default=None,
+        help="Optional isolated feature cache root (e.g. data/processed_yolo11m)",
+    )
     parser.add_argument("--checkpoint-dir", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -488,6 +526,7 @@ def main():
         feature_pipeline=args.feature_pipeline,
         augmentation_profile=args.augmentation_profile,
         rnn_type=args.rnn_type,
+        feature_root=args.feature_root,
         checkpoint_dir=args.checkpoint_dir,
         output_path=args.output,
     )
