@@ -20,17 +20,43 @@ import io
 import json
 import math
 import os
+from pathlib import Path
 import queue
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import wave
 from typing import Any, Dict, List, Optional, Tuple
+import wave
 
 import cv2
 import numpy as np
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.edge_companion import (
+    BlackBoxRingBuffer,
+    EdgeSafetySupervisor,
+    EdgeSpeechVAD,
+    OfflineCompanionCache,
+    SAFE_STOP_COMMAND,
+    ServerEndpointFailover,
+    SonarMedianFilter,
+    SpeechSegmenter,
+)
+
+try:
+    import gi
+    gi.require_version('Gst', '1.0')
+    from gi.repository import Gst
+    Gst.init(None)
+    HAS_GST_PYTHON = True
+except Exception:
+    Gst = None
+    HAS_GST_PYTHON = False
 
 try:
     import requests
@@ -66,6 +92,7 @@ class JetsonEdgeAgent:
     def __init__(
         self,
         server_url: str = 'http://100.86.76.95:5000',
+        fallback_servers: Optional[List[str]] = None,
         serial_port: str = '/dev/ttyUSB0',
         baudrate: int = 115200,
         camera_sensor_id: int = 0,
@@ -77,17 +104,33 @@ class JetsonEdgeAgent:
         output_height: int = 480,
         target_fps: float = 15.0,
         jpeg_quality: int = 60,
+        enable_hw_jpeg: bool = True,
         enable_voice: bool = True,
         mic_device: Optional[str] = None,
         speaker_device: str = 'default',
         speaker_volume: float = 1.0,
-        vad_threshold: float = 0.030,
+        vad_threshold: float = 0.015,
+        vad_mode: str = 'auto',
+        vad_model: Optional[str] = None,
         silence_timeout: float = 0.8,
+        watchdog_timeout: float = 1.2,
+        offline_grace: float = 4.0,
+        oa_trigger_cm: float = 25.0,
+        cache_dir: Optional[str] = None,
+        enable_blackbox: bool = True,
+        blackbox_seconds: float = 30.0,
+        blackbox_max_clips: int = 20,
     ):
-        self.server_url = server_url.rstrip('/')
-        self.frame_endpoint = f'{self.server_url}/api/robot/frame'
-        self.voice_endpoint = f'{self.server_url}/api/voice/interact'
-        self.pending_audio_endpoint = f'{self.server_url}/api/voice/pending_audio'
+        self.failover = ServerEndpointFailover(
+            primary_url=server_url,
+            fallback_urls=fallback_servers,
+            switch_after_failures=3,
+            primary_retry_interval_sec=30.0,
+        )
+        self.server_url = self.failover.current_url
+        self.frame_endpoint = self.failover.endpoint('/api/robot/frame')
+        self.voice_endpoint = self.failover.endpoint('/api/voice/interact')
+        self.pending_audio_endpoint = self.failover.endpoint('/api/voice/pending_audio')
 
         self.serial_port = serial_port
         self.baudrate = baudrate
@@ -101,6 +144,7 @@ class JetsonEdgeAgent:
         self.output_height = output_height
         self.target_fps = max(1.0, float(target_fps))
         self.jpeg_quality = min(95, max(30, int(jpeg_quality)))
+        self.enable_hw_jpeg = bool(enable_hw_jpeg)
 
         self.enable_voice = enable_voice
         self.mic_device = mic_device
@@ -109,11 +153,44 @@ class JetsonEdgeAgent:
         self.vad_threshold = float(vad_threshold)
         self.silence_timeout = float(silence_timeout)
 
+        # Edge resilience subsystems (Speech Gate, Safety Supervisor, Offline Companion, Black-Box)
+        self.vad = EdgeSpeechVAD(
+            mode=vad_mode,
+            model_path=vad_model,
+            min_rms=self.vad_threshold,
+        )
+        self.speech_segmenter = SpeechSegmenter(
+            vad=self.vad,
+            chunk_duration_sec=0.1,
+            pre_roll_chunks=3,
+            confirm_chunks=2,
+            silence_timeout_sec=self.silence_timeout,
+            min_speech_sec=0.4,
+            max_record_sec=10.0,
+        )
+        self.sonar_filter = SonarMedianFilter(window_size=3, max_valid_cm=400.0)
+        self.safety = EdgeSafetySupervisor(
+            watchdog_timeout_sec=watchdog_timeout,
+            offline_grace_sec=offline_grace,
+            safe_stop_repeat_sec=0.5,
+            oa_trigger_cm=oa_trigger_cm,
+        )
+        self.offline_companion = OfflineCompanionCache(cache_dir=cache_dir)
+        self.enable_blackbox = bool(enable_blackbox)
+        self.blackbox = BlackBoxRingBuffer(
+            output_dir=str(Path(cache_dir) / 'blackbox') if cache_dir else None,
+            max_seconds=blackbox_seconds,
+            target_fps=self.target_fps,
+            max_clips=blackbox_max_clips,
+        )
+
         self.running = True
 
         # Decoupled Camera Frame Buffer (Thread-safe, 0 latency)
         self.latest_frame = None
+        self.latest_jpeg_bytes = None
         self.latest_frame_stamp = 0.0
+        self.using_hw_jpeg = False
         self.frame_lock = threading.Lock()
         self.camera_ready = threading.Event()
 
@@ -136,6 +213,8 @@ class JetsonEdgeAgent:
         self.network_stats_lock = threading.Lock()
         self.delivered_frame_times = []
         self.last_video_error = ''
+        self._previous_is_fall = False
+        self._reminder_sync_requested = threading.Event()
 
         # Dedicated Persistent HTTP Sessions (Zero Lock Contention)
         if HAS_REQUESTS:
@@ -145,9 +224,9 @@ class JetsonEdgeAgent:
             self.video_session.mount('http://', v_adapter)
             self.video_session.mount('https://', v_adapter)
 
-            # Dedicated Session 2: Asynchronous Voice I/O
+            # Dedicated Session 2: Asynchronous Voice I/O & Reminder Sync
             self.voice_session = requests.Session()
-            a_adapter = requests.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=2, max_retries=1)
+            a_adapter = requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=4, max_retries=1)
             self.voice_session.mount('http://', a_adapter)
             self.voice_session.mount('https://', a_adapter)
         else:
@@ -155,15 +234,17 @@ class JetsonEdgeAgent:
             self.voice_session = None
 
         print('=' * 65)
-        print('  HAFIBOT - Low-Latency Edge Streamer & Voice Gateway (Jetson Nano)')
+        print('  HAFIBOT - Low-Latency Edge Streamer & Offline Companion (Jetson Nano)')
         print('=' * 65)
-        print(f'  Target Server : {self.server_url}')
+        print(f'  Server Pool   : {" -> ".join(self.failover.urls)}')
         print(f'  Arduino Serial: {self.serial_port} @ {self.baudrate} baud')
-        print(f'  Stream Config : {self.output_width}x{self.output_height} @ {self.target_fps:.1f} FPS (JPEG Q={self.jpeg_quality})')
+        print(f'  Stream Config : {self.output_width}x{self.output_height} @ {self.target_fps:.1f} FPS (JPEG Q={self.jpeg_quality}, HW-JPEG={"ON" if self.enable_hw_jpeg else "OFF"})')
+        print(f'  Safety Guard  : Watchdog={self.safety.watchdog_timeout_sec:.1f}s | OfflineGrace={self.safety.offline_grace_sec:.1f}s | SonarOA<={self.safety.oa_trigger_cm:.0f}cm (3-med)')
+        print(f'  Offline Cache : {len(self.offline_companion.reminders)} cached reminders | BlackBox={"ON (" + str(int(blackbox_seconds)) + "s)" if self.enable_blackbox else "OFF"}')
         print(f'  Voice Support : {"ENABLED (USB Mic + I2S Speaker)" if self.enable_voice else "DISABLED"}')
         if self.enable_voice:
             print(f'    Speaker ALSA: {self.speaker_device} (Volume Gain: {self.speaker_volume:.2f}x)')
-            print(f'    VAD Sens.   : Threshold={self.vad_threshold:.4f}, Silence={self.silence_timeout:.1f}s')
+            print(f'    Speech VAD  : Mode={self.vad.active_mode.upper()}, MinRMS={self.vad_threshold:.4f}, Silence={self.silence_timeout:.1f}s')
         print(f'  HTTP Engine   : {"Requests Session (HTTP Keep-Alive)" if HAS_REQUESTS else "Urllib (Legacy)"}')
         print('=' * 65)
 
@@ -234,13 +315,14 @@ class JetsonEdgeAgent:
                         us_l = float(parts[2])
                         us_c = float(parts[3])
                         us_r = float(parts[4])
+                        filtered = self.sonar_filter.update(us_l, us_c, us_r)
                         with self.telemetry_lock:
-                            self.latest_telemetry = {
+                            self.latest_telemetry.update({
                                 'state': state,
-                                'us_left': us_l,
-                                'us_center': us_c,
-                                'us_right': us_r,
-                            }
+                                'us_left': filtered['us_left'],
+                                'us_center': filtered['us_center'],
+                                'us_right': filtered['us_right'],
+                            })
                 elif text.startswith('#'):
                     print(f'  [ARDUINO] {text}')
             except Exception as e:
@@ -308,7 +390,97 @@ class JetsonEdgeAgent:
         except Exception as e:
             print(f'  [RECOVERY] Could not auto-restart nvargus-daemon: {e}')
 
+    def _build_hw_jpeg_pipeline(self) -> str:
+        sensor_mode_clause = f'sensor-mode={self.camera_sensor_mode} ' if self.camera_sensor_mode >= 0 else ''
+        return (
+            f'nvarguscamerasrc sensor-id={self.camera_sensor_id} {sensor_mode_clause}! '
+            f'video/x-raw(memory:NVMM), width=(int){self.capture_width}, '
+            f'height=(int){self.capture_height}, format=(string)NV12, '
+            f'framerate=(fraction){self.capture_fps}/1 ! '
+            f'queue max-size-buffers=1 leaky=downstream ! '
+            f'nvvidconv flip-method=0 ! '
+            f'video/x-raw(memory:NVMM), width=(int){self.output_width}, '
+            f'height=(int){self.output_height}, format=(string)I420 ! '
+            f'nvjpegenc quality={self.jpeg_quality} ! '
+            f'image/jpeg ! '
+            f'appsink name=jpegsink emit-signals=false max-buffers=1 drop=true sync=false'
+        )
+
+    def _open_hw_jpeg_camera(self):
+        """Open zero-CPU-encode NVMM->nvjpegenc pipeline via PyGObject GStreamer."""
+        if not (self.enable_hw_jpeg and HAS_GST_PYTHON and sys.platform.startswith('linux')):
+            return None, None
+        pipeline_str = self._build_hw_jpeg_pipeline()
+        try:
+            print('  [CAMERA] Trying hardware NVMM + nvjpegenc GStreamer pipeline...')
+            pipeline = Gst.parse_launch(pipeline_str)
+            sink = pipeline.get_by_name('jpegsink')
+            if sink is None:
+                return None, None
+            ret = pipeline.set_state(Gst.State.PLAYING)
+            if ret == Gst.StateChangeReturn.FAILURE:
+                pipeline.set_state(Gst.State.NULL)
+                return None, None
+            for _ in range(5):
+                sample = sink.emit('try-pull-sample', 1000 * Gst.MSECOND)
+                if sample is not None:
+                    buf = sample.get_buffer()
+                    ok, mapinfo = buf.map(Gst.MapFlags.READ)
+                    if ok:
+                        size = len(mapinfo.data)
+                        buf.unmap(mapinfo)
+                        if size > 500:
+                            print('  [CAMERA SUCCESS] CSI streaming via hardware nvjpegenc (zero CPU JPEG encode)!')
+                            return pipeline, sink
+            pipeline.set_state(Gst.State.NULL)
+        except Exception as e:
+            print(f'  [CAMERA INFO] Hardware nvjpegenc unavailable ({e}); falling back to OpenCV.')
+        return None, None
+
     def _camera_worker_loop(self):
+        # 1. Try hardware NVMM -> nvjpegenc pipeline first on Jetson Linux
+        gst_pipeline, gst_sink = self._open_hw_jpeg_camera()
+        if gst_pipeline is not None and gst_sink is not None:
+            self.using_hw_jpeg = True
+            self.camera_ready.set()
+            consecutive_cam_errors = 0
+            try:
+                while self.running:
+                    sample = gst_sink.emit('try-pull-sample', 500 * Gst.MSECOND)
+                    if sample is None:
+                        consecutive_cam_errors += 1
+                        if consecutive_cam_errors > 10:
+                            print('  [CAMERA ERROR] nvjpegenc stream stalled. Reconnecting...')
+                            gst_pipeline.set_state(Gst.State.NULL)
+                            self._restart_nvargus_daemon()
+                            gst_pipeline, gst_sink = self._open_hw_jpeg_camera()
+                            consecutive_cam_errors = 0
+                            if gst_pipeline is None:
+                                break
+                        continue
+                    buf = sample.get_buffer()
+                    ok, mapinfo = buf.map(Gst.MapFlags.READ)
+                    if ok:
+                        jpg_bytes = bytes(mapinfo.data)
+                        buf.unmap(mapinfo)
+                        if len(jpg_bytes) > 500:
+                            consecutive_cam_errors = 0
+                            now_stamp = time.time()
+                            with self.frame_lock:
+                                self.latest_jpeg_bytes = jpg_bytes
+                                self.latest_frame_stamp = now_stamp
+            finally:
+                if gst_pipeline is not None:
+                    try:
+                        gst_pipeline.set_state(Gst.State.NULL)
+                    except Exception:
+                        pass
+            if not self.running:
+                print('  [CAMERA] Hardware JPEG camera worker stopped.')
+                return
+            self.using_hw_jpeg = False
+
+        # 2. Fallback: OpenCV GStreamer (nvvidconv -> BGR) or V4L2
         cap = None
         for attempt in range(3):
             cap = self._open_camera()
@@ -345,6 +517,7 @@ class JetsonEdgeAgent:
             now_stamp = time.time()
             with self.frame_lock:
                 self.latest_frame = frame
+                self.latest_jpeg_bytes = None
                 self.latest_frame_stamp = now_stamp
 
         cap.release()
@@ -381,9 +554,9 @@ class JetsonEdgeAgent:
                 except Exception:
                     pass
 
-    def _play_wav_bytes(self, wav_bytes: bytes):
+    def _play_wav_bytes(self, wav_bytes: bytes, force_local: bool = False):
         """Plays WAV audio bytes on I2S ALSA hardware or sounddevice."""
-        if not self.remote_voice_enabled or not wav_bytes or len(wav_bytes) < 100:
+        if (not force_local and not self.remote_voice_enabled) or not self.enable_voice or not wav_bytes or len(wav_bytes) < 100:
             return
 
         if self.speaker_volume != 1.0:
@@ -460,8 +633,9 @@ class JetsonEdgeAgent:
                 if item is None:
                     break
                 wav_bytes = item if isinstance(item, bytes) else item.get('wav_bytes', b'')
-                if self.remote_voice_enabled:
-                    self._play_wav_bytes(wav_bytes)
+                force_local = bool(isinstance(item, dict) and item.get('local_offline', False))
+                if force_local or self.remote_voice_enabled:
+                    self._play_wav_bytes(wav_bytes, force_local=force_local)
                 self.audio_playback_queue.task_done()
             except queue.Empty:
                 continue
@@ -539,7 +713,8 @@ class JetsonEdgeAgent:
                 # Generic Qwen replies run on CPU to protect vision CUDA and may
                 # take longer on their first lazy model load. Voice has its own
                 # session/thread, so this does not block camera delivery.
-                resp = self.voice_session.post(self.voice_endpoint, files=files, timeout=(1.0, 45.0))
+                voice_url = self.failover.endpoint('/api/voice/interact')
+                resp = self.voice_session.post(voice_url, files=files, timeout=(1.0, 45.0))
                 if resp.status_code == 200:
                     data = resp.json()
                     transcript = data.get('transcript', '')
@@ -590,7 +765,7 @@ class JetsonEdgeAgent:
                 except queue.Full:
                     pass
 
-        print(f'  [VOICE] Microphone listening at {hw_samplerate} Hz (Callback VAD, Threshold={self.vad_threshold:.4f})...')
+        print(f'  [VOICE] Microphone listening at {hw_samplerate} Hz (SpeechGate={self.vad.active_mode.upper()}, MinRMS={self.vad_threshold:.4f})...')
 
         try:
             with sd.InputStream(
@@ -601,17 +776,11 @@ class JetsonEdgeAgent:
                 blocksize=chunk_size,
                 callback=_audio_callback,
             ):
-                recording = False
-                recorded_frames = []
-                silence_chunks = 0
-                silence_chunks_limit = int(self.silence_timeout / 0.1)
-                max_record_chunks = int(10.0 / 0.1)
-
+                was_recording = False
                 while self.running:
-                    if not self.remote_voice_enabled:
-                        recording = False
-                        recorded_frames.clear()
-                        silence_chunks = 0
+                    if not self.remote_voice_enabled or not self.safety.server_online:
+                        self.speech_segmenter.reset()
+                        was_recording = False
                         while True:
                             try:
                                 audio_raw_queue.get_nowait()
@@ -625,47 +794,32 @@ class JetsonEdgeAgent:
                         continue
 
                     if self.is_speaking.is_set():
-                        recording = False
-                        recorded_frames.clear()
-                        silence_chunks = 0
+                        self.speech_segmenter.reset()
+                        was_recording = False
                         continue
 
-                    rms = math.sqrt(float(np.mean(chunk**2))) if chunk.size > 0 else 0.0
+                    completed_audio, vad_info = self.speech_segmenter.feed(chunk, sample_rate=hw_samplerate)
+                    if self.speech_segmenter.recording and not was_recording:
+                        print(
+                            f"  [MIC] Speech confirmed ({vad_info.get('mode')}, "
+                            f"RMS={vad_info.get('rms', 0.0):.4f}, Band={vad_info.get('band_ratio', 0.0):.2f}), recording..."
+                        )
+                    was_recording = self.speech_segmenter.recording
 
-                    if not recording:
-                        if rms >= self.vad_threshold:
-                            recording = True
-                            recorded_frames = [chunk.copy()]
-                            silence_chunks = 0
-                            print(f'  [MIC] ??? Speech detected (RMS: {rms:.4f} > {self.vad_threshold:.4f}), recording...')
-                    else:
-                        recorded_frames.append(chunk.copy())
-                        if rms < self.vad_threshold:
-                            silence_chunks += 1
-                        else:
-                            silence_chunks = 0
-
-                        if silence_chunks >= silence_chunks_limit or len(recorded_frames) >= max_record_chunks:
-                            recording = False
-                            silence_chunks = 0
-                            duration_sec = len(recorded_frames) * 0.1
-
-                            if duration_sec >= 0.4:
-                                print(f'  [MIC] ?? Speech captured ({duration_sec:.1f}s, {hw_samplerate}Hz). Resampling to 16kHz & uploading...')
-                                full_audio = np.concatenate(recorded_frames, axis=0).flatten()
-                                if hw_samplerate != 16000:
-                                    full_audio = resample_audio(full_audio, hw_samplerate, 16000)
-                                int_samples = (np.clip(full_audio, -1.0, 1.0) * 32767.0).astype(np.int16)
-                                bio = io.BytesIO()
-                                with wave.open(bio, 'wb') as wf:
-                                    wf.setnchannels(1)
-                                    wf.setsampwidth(2)
-                                    wf.setframerate(16000)
-                                    wf.writeframes(int_samples.tobytes())
-                                self._send_audio_to_server(bio.getvalue())
-                            else:
-                                print('  [MIC] Discarded noise click (< 0.4s)')
-                            recorded_frames.clear()
+                    if completed_audio is not None and completed_audio.size > 0:
+                        duration_sec = float(completed_audio.size) / float(hw_samplerate)
+                        print(f'  [MIC] Speech captured ({duration_sec:.1f}s, {hw_samplerate}Hz). Resampling to 16kHz & uploading...')
+                        full_audio = completed_audio
+                        if hw_samplerate != 16000:
+                            full_audio = resample_audio(full_audio, hw_samplerate, 16000)
+                        int_samples = (np.clip(full_audio, -1.0, 1.0) * 32767.0).astype(np.int16)
+                        bio = io.BytesIO()
+                        with wave.open(bio, 'wb') as wf:
+                            wf.setnchannels(1)
+                            wf.setsampwidth(2)
+                            wf.setframerate(16000)
+                            wf.writeframes(int_samples.tobytes())
+                        self._send_audio_to_server(bio.getvalue())
         except Exception as e:
             print(f'  [VOICE ERROR] Microphone callback error: {e}')
 
@@ -691,10 +845,26 @@ class JetsonEdgeAgent:
                 except queue.Empty:
                     continue
 
-                server_response = self._send_frame_http(jpeg_bytes, telem, capture_stamp, worker_session)
+                active_base = self.failover.current_url
+                server_response = self._send_frame_http(
+                    jpeg_bytes, telem, capture_stamp, worker_session, base_url=active_base
+                )
 
                 if server_response and server_response.get('success'):
                     consecutive_net_errors = 0
+                    self.failover.record_success(active_base)
+                    conn_event = self.safety.mark_server_ok()
+                    if conn_event in ('connected', 'reconnected'):
+                        self._reminder_sync_requested.set()
+                        if conn_event == 'reconnected':
+                            print(f'  [NETWORK] Server reconnected ({active_base}). Exiting offline companion mode.')
+                            if self.enable_voice:
+                                wav = self.offline_companion.resolve_audio_wav(
+                                    'connection_restored',
+                                    fallback_text='Koneksi ke server kembali normal.',
+                                )
+                                self._enqueue_local_audio(wav)
+
                     if 'voice_enabled' in server_response:
                         self._set_remote_voice_enabled(server_response['voice_enabled'])
                     now_mono = time.monotonic()
@@ -702,18 +872,34 @@ class JetsonEdgeAgent:
                         self.delivered_frame_times.append(now_mono)
                         cutoff = now_mono - 5.0
                         self.delivered_frame_times = [t for t in self.delivered_frame_times if t >= cutoff]
+
+                    # Rising-edge Fall black-box dump to SD card
+                    is_fall = bool(server_response.get('is_fall', False))
+                    if is_fall and not self._previous_is_fall and self.enable_blackbox:
+                        clip_path = self.blackbox.dump_clip('fall_detected', async_write=True)
+                        if clip_path:
+                            print(f'  [BLACKBOX] Saving pre-fall clip: {clip_path.name}')
+                    self._previous_is_fall = is_fall
+
+                    # Local <25cm obstacle guard before forwarding to Arduino
                     motor_cmd = server_response.get('command')
                     if motor_cmd:
-                        self._write_serial(motor_cmd)
+                        min_sonar = self.sonar_filter.min_valid_distance_cm()
+                        guarded_cmd, overridden = self.safety.guard_motor_command(motor_cmd, min_sonar)
+                        if overridden:
+                            print(f'  [SAFETY GUARD] Local obstacle override ({min_sonar:.0f}cm <= {self.safety.oa_trigger_cm:.0f}cm) -> STOP')
+                        self._write_serial(guarded_cmd)
                     if server_response.get('has_voice_pending') and not self.is_fetching_audio:
                         self._fetch_pending_audio_async()
                 else:
                     consecutive_net_errors += 1
-                    if consecutive_net_errors % 30 == 1:
+                    switched, next_url = self.failover.record_failure(active_base)
+                    if switched:
+                        self.server_url = next_url
+                        print(f'  [FAILOVER] Switching server endpoint: {active_base} -> {next_url}')
+                    if consecutive_net_errors % 20 == 1:
                         detail = f' ({self.last_video_error})' if self.last_video_error else ''
-                        print(f'  [NETWORK] Menunggu Laptop Server di {self.server_url}{detail}...')
-                    if consecutive_net_errors >= 15:
-                        self._write_serial('<S,0,0.500,0>\n')
+                        print(f'  [NETWORK] Menunggu Server di {self.failover.current_url}{detail}...')
 
                 self.outgoing_frame_queue.task_done()
         finally:
@@ -729,7 +915,7 @@ class JetsonEdgeAgent:
         return (len(times) - 1) / elapsed if elapsed > 0 else 0.0
 
     def _send_frame_http(self, jpeg_bytes: bytes, telemetry: dict, capture_stamp: float,
-                         session=None) -> Optional[dict]:
+                         session=None, base_url: Optional[str] = None) -> Optional[dict]:
         if HAS_REQUESTS and session is not None:
             try:
                 t_send_start = time.perf_counter()
@@ -738,7 +924,8 @@ class JetsonEdgeAgent:
                     'telemetry': json.dumps(telemetry),
                     'capture_stamp': str(capture_stamp),
                 }
-                resp = session.post(self.frame_endpoint, files=files, data=data, timeout=(1.5, 2.0))
+                endpoint = self.failover.endpoint('/api/robot/frame', base_url=base_url)
+                resp = session.post(endpoint, files=files, data=data, timeout=(1.0, 1.5))
                 rtt_ms = (time.perf_counter() - t_send_start) * 1000.0
                 with self.telemetry_lock:
                     self.latest_telemetry['net_rtt_ms'] = round(rtt_ms, 1)
@@ -751,6 +938,101 @@ class JetsonEdgeAgent:
                 return None
         return None
 
+    def _sync_reminders_from_server(self, session) -> bool:
+        if not HAS_REQUESTS or session is None:
+            return False
+        try:
+            status_url = self.failover.endpoint('/api/voice/status')
+            resp = session.get(status_url, timeout=(1.0, 2.0))
+            if resp.status_code == 200:
+                payload = resp.json()
+                reminders = payload.get('reminders')
+                if isinstance(reminders, list):
+                    count = self.offline_companion.sync_reminders(reminders)
+                    print(f'  [OFFLINE SYNC] Synced {count} reminders to local Jetson cache.')
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _enqueue_local_audio(self, wav_bytes: bytes):
+        if not self.enable_voice or not wav_bytes:
+            return
+        try:
+            self.audio_playback_queue.put_nowait({'wav_bytes': wav_bytes, 'local_offline': True})
+        except queue.Full:
+            pass
+
+    def _watchdog_and_offline_loop(self):
+        """10 Hz local safety watchdog, primary LAN probe, reminder sync & offline companion."""
+        sync_session = requests.Session() if HAS_REQUESTS else None
+        last_reminder_sync = 0.0
+        last_sync_attempt = 0.0
+        last_offline_check = 0.0
+        try:
+            while self.running:
+                now_mono = time.monotonic()
+                wd = self.safety.check_watchdog(now=now_mono)
+
+                if wd['send_safe_stop']:
+                    self._write_serial(SAFE_STOP_COMMAND)
+
+                transition = wd['transition']
+                if transition == 'link_lost':
+                    print(f'  [WATCHDOG] Server link lost (>{self.safety.watchdog_timeout_sec:.1f}s) -> immediate SAFE STOP!')
+                    if self.enable_blackbox:
+                        clip_path = self.blackbox.dump_clip('server_disconnect', async_write=True)
+                        if clip_path:
+                            print(f'  [BLACKBOX] Saving pre-disconnect clip: {clip_path.name}')
+                elif transition in ('offline_companion_entered', 'offline_startup'):
+                    print('  [OFFLINE COMPANION] Server unreachable -> local reminder & safety mode ACTIVE.')
+                    if self.enable_voice and transition == 'offline_companion_entered':
+                        wav = self.offline_companion.resolve_audio_wav(
+                            'connection_lost',
+                            fallback_text='Koneksi ke server terputus. Robot berhenti aman dan pengingat lokal aktif.',
+                        )
+                        self._enqueue_local_audio(wav)
+
+                if wd['server_online']:
+                    # Sync reminders on startup/reconnect and every 60s (10s retry backoff on failure)
+                    due_sync = (
+                        self._reminder_sync_requested.is_set()
+                        or (last_reminder_sync == 0.0 and (now_mono - last_sync_attempt >= 10.0))
+                        or (last_reminder_sync > 0.0 and (now_mono - last_reminder_sync >= 60.0))
+                    )
+                    if due_sync and (now_mono - last_sync_attempt >= 5.0 or self._reminder_sync_requested.is_set()):
+                        self._reminder_sync_requested.clear()
+                        last_sync_attempt = now_mono
+                        if self._sync_reminders_from_server(sync_session):
+                            last_reminder_sync = now_mono
+
+                    # If running on fallback (e.g. Tailscale), probe primary (LAN) periodically
+                    probe_url = self.failover.should_probe_primary(now=now_mono)
+                    if probe_url and sync_session is not None:
+                        try:
+                            resp = sync_session.get(
+                                self.failover.endpoint('/api/voice/status', base_url=probe_url),
+                                timeout=(0.8, 1.0),
+                            )
+                            if resp.status_code == 200:
+                                self.failover.record_success(probe_url)
+                                self.server_url = probe_url
+                                print(f'  [FAILOVER] Primary LAN server recovered -> switching back to {probe_url}')
+                        except Exception:
+                            pass
+                elif wd['offline_companion_active'] and (now_mono - last_offline_check >= 5.0):
+                    last_offline_check = now_mono
+                    due_items = self.offline_companion.check_due_reminders()
+                    for item in due_items:
+                        prompt, wav_bytes = self.offline_companion.build_reminder_audio(item)
+                        print(f'  [OFFLINE REMINDER] Triggered: "{prompt}"')
+                        self._enqueue_local_audio(wav_bytes)
+
+                time.sleep(0.1)
+        finally:
+            if sync_session is not None:
+                sync_session.close()
+
     def _fetch_pending_audio_async(self):
         if (not self.remote_voice_enabled or not HAS_REQUESTS
                 or self.voice_session is None or self.is_fetching_audio):
@@ -759,7 +1041,8 @@ class JetsonEdgeAgent:
 
         def _fetcher():
             try:
-                resp = self.voice_session.get(self.pending_audio_endpoint, timeout=2.0)
+                pending_url = self.failover.endpoint('/api/voice/pending_audio')
+                resp = self.voice_session.get(pending_url, timeout=2.0)
                 if resp.status_code == 200:
                     data = resp.json()
                     if data.get('voice_enabled') is False:
@@ -789,6 +1072,9 @@ class JetsonEdgeAgent:
         threading.Thread(target=self._network_sender_loop, daemon=True).start()
         threading.Thread(target=self._network_sender_loop, daemon=True).start()
 
+        # Local Safety Watchdog + Offline Companion Thread
+        threading.Thread(target=self._watchdog_and_offline_loop, daemon=True).start()
+
         if self.enable_voice:
             spk_thread = threading.Thread(target=self._speaker_worker_loop, daemon=True)
             spk_thread.start()
@@ -815,17 +1101,25 @@ class JetsonEdgeAgent:
                 t_loop_start = time.monotonic()
 
                 with self.frame_lock:
-                    frame = self.latest_frame.copy() if self.latest_frame is not None else None
+                    hw_jpeg = self.latest_jpeg_bytes
+                    frame = None if hw_jpeg is not None else (
+                        self.latest_frame.copy() if self.latest_frame is not None else None
+                    )
                     capture_stamp = self.latest_frame_stamp
 
-                if frame is None:
+                if hw_jpeg is not None:
+                    jpeg_bytes = hw_jpeg
+                elif frame is not None:
+                    success, buffer = cv2.imencode('.jpg', frame, encode_params)
+                    if not success:
+                        continue
+                    jpeg_bytes = buffer.tobytes()
+                else:
                     time.sleep(0.005)
                     continue
 
-                success, buffer = cv2.imencode('.jpg', frame, encode_params)
-                if not success:
-                    continue
-                jpeg_bytes = buffer.tobytes()
+                if self.enable_blackbox:
+                    self.blackbox.push(jpeg_bytes, capture_stamp)
 
                 with self.telemetry_lock:
                     telem = dict(self.latest_telemetry)
@@ -856,7 +1150,13 @@ class JetsonEdgeAgent:
                 if now_mono - last_fps_log_time >= 2.0:
                     current_fps = sum(fps_history) / max(1, len(fps_history))
                     delivered_fps = self._delivered_fps()
-                    print(f'  [STREAM] Capture: {current_fps:4.1f} FPS | Delivered: {delivered_fps:4.1f} FPS | Arduino: {telem.get("state")} | Sonar: [{telem.get("us_left",0):.0f}, {telem.get("us_center",0):.0f}, {telem.get("us_right",0):.0f}]cm')
+                    link_tag = 'ONLINE' if self.safety.server_online else ('OFFLINE_COMPANION' if self.safety.offline_companion_active else 'CONNECTING')
+                    enc_tag = 'HW' if self.using_hw_jpeg else 'CPU'
+                    print(
+                        f'  [STREAM] Cap:{current_fps:4.1f}({enc_tag}) | Deliv:{delivered_fps:4.1f} FPS | '
+                        f'{link_tag}({self.failover.current_url}) | Arduino:{telem.get("state")} | '
+                        f'Sonar:[{telem.get("us_left",0):.0f},{telem.get("us_center",0):.0f},{telem.get("us_right",0):.0f}]cm'
+                    )
                     last_fps_log_time = now_mono
 
                 elapsed = time.monotonic() - t_loop_start
@@ -878,20 +1178,33 @@ class JetsonEdgeAgent:
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Hafibot Low-Latency Edge Streamer & Voice Gateway')
-    parser.add_argument('--server', type=str, default='http://100.86.76.95:5000', help='Laptop Server URL (e.g. http://100.86.76.95:5000)')
+    parser = argparse.ArgumentParser(description='Hafibot Low-Latency Edge Streamer & Offline Companion')
+    parser.add_argument('--server', type=str, default='http://100.86.76.95:5000', help='Primary Laptop Server URL (prefer local LAN IP, e.g. http://192.168.1.10:5000)')
+    parser.add_argument('--fallback-server', type=str, action='append', default=None, help='Optional fallback server URL(s) (e.g. Tailscale http://100.86.76.95:5000)')
     parser.add_argument('--serial', type=str, default='/dev/ttyUSB0', help='Arduino serial port (default: /dev/ttyUSB0)')
     parser.add_argument('--baud', type=int, default=115200, help='Serial baudrate (default: 115200)')
     parser.add_argument('--fps', type=float, default=15.0, help='Target streaming FPS (default: 15.0)')
     parser.add_argument('--quality', type=int, default=60, help='JPEG compression quality 30-95 (default: 60)')
     parser.add_argument('--resolution', type=str, default='640x480', help='Camera output resolution WxH, e.g. 640x480, 384x288, 1280x720 (default: 640x480)')
+    parser.add_argument('--hw-jpeg', dest='enable_hw_jpeg', action='store_true', default=True, help='Use Jetson hardware nvjpegenc when available (default: enabled)')
+    parser.add_argument('--no-hw-jpeg', dest='enable_hw_jpeg', action='store_false', help='Disable hardware nvjpegenc and force OpenCV CPU JPEG encode')
     parser.add_argument('--enable-voice', action='store_true', default=True, help='Enable USB mic capture & I2S speaker playback')
     parser.add_argument('--no-voice', dest='enable_voice', action='store_false', help='Disable voice subsystem')
     parser.add_argument('--mic-device', type=str, default=None, help='Microphone device name or index in sounddevice (default: auto-detect USB mic)')
     parser.add_argument('--speaker-device', type=str, default='default', help='ALSA speaker device (e.g. plughw:tegrasndt210ref,0 or default)')
     parser.add_argument('--speaker-volume', type=float, default=1.0, help='Speaker digital volume scale multiplier (e.g. 1.3 for +30%% volume)')
-    parser.add_argument('--vad-threshold', type=float, default=0.030, help='Mic VAD RMS energy threshold (default: 0.030)')
+    parser.add_argument('--vad-mode', choices=['auto', 'silero', 'spectral', 'rms'], default='auto', help='Local speech gate mode (default: auto = Silero ONNX if present, else speech-band spectral)')
+    parser.add_argument('--vad-model', type=str, default=None, help='Optional path to silero_vad.onnx model')
+    parser.add_argument('--vad-threshold', type=float, default=0.015, help='Minimum speech RMS floor for VAD (default: 0.015)')
     parser.add_argument('--silence-timeout', type=float, default=0.8, help='VAD silence timeout in seconds (default: 0.8)')
+    parser.add_argument('--watchdog-timeout', type=float, default=1.2, help='Seconds without server ack before immediate local SAFE STOP (default: 1.2)')
+    parser.add_argument('--offline-grace', type=float, default=4.0, help='Seconds offline before activating offline companion mode (default: 4.0)')
+    parser.add_argument('--oa-trigger-cm', type=float, default=25.0, help='Local sonar obstacle override threshold in cm (default: 25.0)')
+    parser.add_argument('--cache-dir', type=str, default=None, help='Local directory for offline reminders, audio prompts, and black-box clips')
+    parser.add_argument('--blackbox', dest='enable_blackbox', action='store_true', default=True, help='Enable 30s local black-box ring buffer (default: enabled)')
+    parser.add_argument('--no-blackbox', dest='enable_blackbox', action='store_false', help='Disable local black-box ring buffer')
+    parser.add_argument('--blackbox-seconds', type=float, default=30.0, help='Ring buffer duration in seconds (default: 30.0)')
+    parser.add_argument('--blackbox-max-clips', type=int, default=20, help='Maximum black-box clips retained on disk (default: 20)')
     args = parser.parse_args()
 
     out_w, out_h = 640, 480
@@ -904,6 +1217,7 @@ def main():
 
     agent = JetsonEdgeAgent(
         server_url=args.server,
+        fallback_servers=args.fallback_server,
         capture_width=max(1280, out_w),
         capture_height=max(720, out_h),
         output_width=out_w,
@@ -912,12 +1226,22 @@ def main():
         baudrate=args.baud,
         target_fps=args.fps,
         jpeg_quality=args.quality,
+        enable_hw_jpeg=args.enable_hw_jpeg,
         enable_voice=args.enable_voice,
         mic_device=args.mic_device,
         speaker_device=args.speaker_device,
         speaker_volume=args.speaker_volume,
         vad_threshold=args.vad_threshold,
+        vad_mode=args.vad_mode,
+        vad_model=args.vad_model,
         silence_timeout=args.silence_timeout,
+        watchdog_timeout=args.watchdog_timeout,
+        offline_grace=args.offline_grace,
+        oa_trigger_cm=args.oa_trigger_cm,
+        cache_dir=args.cache_dir,
+        enable_blackbox=args.enable_blackbox,
+        blackbox_seconds=args.blackbox_seconds,
+        blackbox_max_clips=args.blackbox_max_clips,
     )
     agent.run()
 

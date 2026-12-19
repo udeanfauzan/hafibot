@@ -382,3 +382,39 @@ hafibot/
   python src/train_loso.py --feature-root data/processed_yolo11m --checkpoint-dir models/candidates/loso_yolo11m --output results/logs/loso_yolo11m/loso_results.json
   ```
 - Verification: `scripts/manage_subject_metadata.py --validate` passed (332/332 assigned); `pytest tests/test_subject_metadata.py` passed (**10 passed**); independent checkpoint/leakage/SHA-256 verification passed.
+
+---
+
+## 15. Edge Feasibility Gate 1, Jetson Offline Companion & Robot Disconnect Push Monitor (December 2026)
+
+### 15.1 Gate 1 Feasibility Benchmark: `yolov8n-pose` (640 & 416) vs `yolo11m-pose`
+- Evaluated whether full fall detection could be deployed directly on the Jetson Nano 4GB (Tegra X1 Maxwell) using `yolov8n-pose` (`640x640` and `416x416`, `rect=True` letterbox, identical `YOLOPoseDetector` policy, conf 0.35) in an isolated experiment folder (subsequently cleaned up; active models untouched).
+- **Pose Visibility & Jitter (332 videos / 29,588 frames)**:
+  - `yolo11m_640` (Baseline): **97.85%** pose detected (635 missing; 278 Fall missing; backward fall 98.34% / 10 miss; `new_aug` 21 cm Fall 99.24% / 12 miss; ADL torso jitter med/p95 `1.88 / 9.24 px`; shoulder Δ `0.93 / 6.25 px`).
+  - `yolov8n_640`: **94.97%** detected (**1,488 missing**; **877 Fall missing = 3.2×**; backward fall **90.38%** / 58 miss; `new_aug` Fall 96.41% / 57 miss; ADL jitter `2.04 / 10.56 px`).
+  - `yolov8n_416`: **94.11%** detected (**1,743 missing**; **1,175 Fall missing = 4.2×**; backward fall **82.26%** / 107 miss; `new_aug` Fall 96.78% / 51 miss; ADL jitter `2.06 / 11.36 px`).
+- **Full Runtime State-Machine Replay (50 Val / 50 Regression clips, retrained 1D CNN-BiLSTM)**:
+  - `yolo11m_640` (`temporal_v2 @ 0.72`): Val **18/19** (1 FP, 0.70 s) | Reg **19/19** (1 FP, 0.73 s); `@ 0.90` Reg **18/19** (0 FP, 0.80 s).
+  - `yolov8n_640`: Val-selected `geometry_v2 @ 0.85` collapsed on Regression to **12/19 (63.2% recall)** (0 FP, 1.07 s); even `temporal_v2 @ 0.74` reached only **16/19 (84.2%)** with median delay **1.30 s** (~2× slower).
+  - `yolov8n_416`: Val-selected `legacy_v1 @ 0.56` yielded **17/19** with **3 Val FP (74.6 false-alert/h proxy)** and **2 Reg FP** (`ADL_Berbaring_controlled_13`/`14`), while `temporal_v2` dropped to **15/19** on validation and **16/19** (2 FP) on regression due to pose dropouts breaking consecutive-frame confirmation.
+- **Decision**: **Gate 1 FAILED** for moving primary fall detection onto Jetson Nano 4GB. Kept the **Edge–Local Server Collaborative Architecture** (`yolo11m-pose` + CNN-BiLSTM on laptop GPU) and shifted Jetson Nano improvements to resilience, low-level safety, audio gating, and offline companion fallback.
+
+### 15.2 Jetson Nano Edge Resilience & Offline Companion (`src/edge_companion.py`, `scripts/jetson_edge_agent.py`, `scripts/start_edge_agent.sh`)
+- Created zero-PyTorch, Python 3.6+ (JetPack 4.6) compatible module `src/edge_companion.py` and integrated it into `scripts/jetson_edge_agent.py`:
+  1. **LAN → Tailscale Auto-Failover (`ServerEndpointFailover`)**: Supports `--fallback-server` (and optional 3rd CLI arg in `scripts/start_edge_agent.sh`), switches endpoints after 3 consecutive failures, and probes primary LAN every 30 s to recover low-latency local routing automatically.
+  2. **Local Speech Gate (`EdgeSpeechVAD`, `SpeechSegmenter`)**: Replaces naive RMS gating with optional **Silero VAD ONNX** (`models/silero_vad.onnx`, auto-detected) or built-in pure-NumPy **Adaptive 300–3400 Hz Speech-Band Spectral VAD** + 300 ms pre-roll + 2-chunk confirmation to reject mecanum motor rumble, high-frequency hiss, and impulse clicks.
+  3. **Hardware Camera Pipeline + Local Safety Watchdog (`SonarMedianFilter`, `EdgeSafetySupervisor`)**:
+     - Added optional NVMM → `nvjpegenc` PyGObject GStreamer pipeline (zero CPU JPEG encode on Jetson) with automatic OpenCV fallback.
+     - Added 3-sample sliding median filter on 3× HC-SR04 sonar channels, 10 Hz link-loss watchdog (immediate `<S,0,0.500,0>` safe-stop after **1.2 s** without server ack, repeating every 0.5 s), and local ≤ 25 cm obstacle command override on active `<F,...,1>` drive commands (never altering `<E>`, `<R>`, or `<S>`).
+  4. **Offline Companion Cache (`OfflineCompanionCache`)**: Periodically syncs reminders from existing `/api/voice/status` to `data/edge_cache/offline_reminders.json`. When server is unreachable > 4 s (`--offline-grace`), plays local disconnect audio/chime and activates local offline reminder scheduling (daily prayer repeats + one-shot tasks; resolves cached WAV → `espeak-ng -v id` → synthesized 16 kHz chimes), handing control cleanly back on reconnect.
+  5. **Local Black-Box Ring Buffer (`BlackBoxRingBuffer`)**: Retains the latest 30 s of JPEG frames in RAM (~10–12 MB) and dumps `.avi` + `.json` metadata clips to `data/edge_cache/blackbox/` on rising-edge fall detections or sudden server disconnects, with per-reason cooldown and 20-clip disk quota rotation.
+
+### 15.3 Server-Side Robot Disconnect & Reconnect Web Push Monitor (`src/server_app.py`)
+- Extracted shared Web Push dispatcher `_dispatch_webpush_payload` (retaining 404/410 expired-subscription pruning) and added a background robot connection monitor (`_evaluate_robot_connection_monitor`, `_send_robot_connection_push`, `_start_robot_connection_monitor`):
+  - **Initial-connection gate**: Only activates after the robot has sent at least one frame (`_current_frame_received_monotonic > 0`) and remains disconnected past `HAFIBOT_OFFLINE_PUSH_GRACE_SEC` (default **15 s**) to avoid startup spam and brief Wi-Fi hiccups.
+  - **1-minute repeat + instant reconnect notice**: Sends Web Push every **60 s** (`HAFIBOT_OFFLINE_PUSH_INTERVAL_SEC`) while disconnected with elapsed offline duration and alert count, and immediately dispatches **1×** reconnect confirmation push via `image_callback` once frames resume.
+  - **Fall-alert isolation**: Uses dedicated lock/timer separate from `PUSH_COOLDOWN_SEC` / `_last_push_time`, and updated `/sw.js` to use `tag: data.tag || 'hafibot-fall-alert'` so offline/reconnect alerts (`tag: 'hafibot-robot-offline'`) replace themselves cleanly without ever overwriting or blocking urgent fall notifications (`hafibot-fall-alert`).
+
+### Verification
+- `py_compile` passed on `src/edge_companion.py`, `scripts/jetson_edge_agent.py`, `src/server_app.py`, `tests/test_edge_companion.py`, and `tests/test_flask_monitoring.py`.
+- `pytest tests/test_edge_companion.py tests/test_flask_monitoring.py tests/test_human_following_safety.py tests/test_jetson_recording.py`: **52 passed** (13 new edge companion tests + 16 Flask monitoring tests including 2 new offline/reconnect push isolation tests + 21 human following safety tests + 2 Jetson recording tests).

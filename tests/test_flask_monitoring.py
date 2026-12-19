@@ -1,6 +1,7 @@
 """Focused safety and security tests for the monitoring web application."""
 
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -87,6 +88,12 @@ class FlaskMonitoringTests(unittest.TestCase):
         monitor._fall_clear_started_monotonic = None
         monitor._login_failures = {}
         monitor._push_subscriptions = []
+        monitor._last_push_time = 0.0
+        monitor._robot_offline_notified = False
+        monitor._robot_offline_since_monotonic = 0.0
+        monitor._robot_offline_since_wall_str = ''
+        monitor._robot_offline_last_push_monotonic = 0.0
+        monitor._robot_offline_alert_count = 0
         monitor.HAS_WEBPUSH = False
         monitor.VAPID_PRIVATE_KEY = ''
         monitor.VAPID_PUBLIC_KEY = ''
@@ -304,6 +311,93 @@ class FlaskMonitoringTests(unittest.TestCase):
         self.assertEqual(reset_res.status_code, 200)
         self.assertEqual(monitor.follow_stop_dist_cm, monitor.DEFAULT_FOLLOW_STOP_CM)
         self.assertEqual(monitor.follow_start_dist_cm, monitor.DEFAULT_FOLLOW_START_CM)
+
+    def test_robot_offline_push_requires_initial_connection_and_repeats_every_minute(self):
+        sent_payloads = []
+
+        def fake_webpush(subscription_info, data, **_kwargs):
+            sent_payloads.append(json.loads(data))
+
+        monitor.HAS_WEBPUSH = True
+        monitor.VAPID_PRIVATE_KEY = 'fake-vapid-private-key'
+        monitor.VAPID_EMAIL = 'mailto:test@example.com'
+        monitor._push_subscriptions = [{'endpoint': 'https://push.example/sub1'}]
+
+        with mock.patch.object(monitor, 'webpush', side_effect=fake_webpush, create=True):
+            # 1. Server just booted, robot never connected yet -> zero offline push
+            self.assertIsNone(monitor._check_robot_connection_and_notify(now_monotonic=100.0))
+            self.assertEqual(len(sent_payloads), 0)
+
+            # 2. Robot connects at t=100.0
+            monitor._current_frame_received_monotonic = 100.0
+            self.assertIsNone(monitor._check_robot_connection_and_notify(now_monotonic=101.0))
+
+            # 3. Brief 10s hiccup (< 15s grace) -> no false alarm push
+            self.assertIsNone(monitor._check_robot_connection_and_notify(now_monotonic=110.0))
+            self.assertEqual(len(sent_payloads), 0)
+
+            # 4. Sustained disconnect at t=115.0 (>= 15s grace) -> 1st offline push
+            ev1 = monitor._check_robot_connection_and_notify(now_monotonic=115.0)
+            self.assertEqual(ev1, 'offline')
+            self.assertEqual(len(sent_payloads), 1)
+            self.assertEqual(sent_payloads[-1]['tag'], 'hafibot-robot-offline')
+            self.assertIn('peringatan ke-1', sent_payloads[-1]['body'])
+
+            # 5. Still within 60s repeat interval -> no duplicate push
+            self.assertIsNone(monitor._check_robot_connection_and_notify(now_monotonic=170.0))
+            self.assertEqual(len(sent_payloads), 1)
+
+            # 6. +60s later (t=175.0) -> 2nd offline push
+            ev2 = monitor._check_robot_connection_and_notify(now_monotonic=175.0)
+            self.assertEqual(ev2, 'offline')
+            self.assertEqual(len(sent_payloads), 2)
+            self.assertIn('peringatan ke-2', sent_payloads[-1]['body'])
+
+            # 7. +120s later (t=235.0) -> 3rd offline push
+            ev3 = monitor._check_robot_connection_and_notify(now_monotonic=235.0)
+            self.assertEqual(ev3, 'offline')
+            self.assertEqual(len(sent_payloads), 3)
+            self.assertIn('peringatan ke-3', sent_payloads[-1]['body'])
+
+            # 8. Robot reconnects at t=250.0 -> exactly 1 reconnect push
+            monitor._current_frame_received_monotonic = 250.0
+            ev_rec = monitor._check_robot_connection_and_notify(now_monotonic=250.5)
+            self.assertEqual(ev_rec, 'reconnected')
+            self.assertEqual(len(sent_payloads), 4)
+            self.assertEqual(sent_payloads[-1]['tag'], 'hafibot-robot-offline')
+            self.assertIn('Terhubung Kembali', sent_payloads[-1]['title'])
+
+            # 9. Subsequent ticks while online -> no duplicate reconnect push
+            self.assertIsNone(monitor._check_robot_connection_and_notify(now_monotonic=255.0))
+            self.assertEqual(len(sent_payloads), 4)
+
+    def test_offline_push_does_not_block_or_overwrite_fall_alert_push(self):
+        sent_payloads = []
+
+        def fake_webpush(subscription_info, data, **_kwargs):
+            sent_payloads.append(json.loads(data))
+
+        monitor.HAS_WEBPUSH = True
+        monitor.VAPID_PRIVATE_KEY = 'fake-vapid-private-key'
+        monitor.VAPID_EMAIL = 'mailto:test@example.com'
+        monitor._push_subscriptions = [{'endpoint': 'https://push.example/sub1'}]
+
+        with mock.patch.object(monitor, 'webpush', side_effect=fake_webpush, create=True):
+            # Trigger offline push immediately before a fall alert
+            monitor._current_frame_received_monotonic = 100.0
+            self.assertEqual(monitor._check_robot_connection_and_notify(now_monotonic=120.0), 'offline')
+
+            # Urgent fall alert must STILL fire immediately (separate cooldown & separate tag)
+            monitor._send_push_notifications({'id': 'inc-001', 'snapshot_filename': None})
+            self.assertEqual(len(sent_payloads), 2)
+            self.assertEqual(sent_payloads[0]['tag'], 'hafibot-robot-offline')
+            self.assertEqual(sent_payloads[1]['tag'], 'hafibot-fall-alert')
+
+        # Verify Service Worker respects custom data.tag
+        client = monitor.app.test_client()
+        sw_resp = client.get('/sw.js')
+        self.assertEqual(sw_resp.status_code, 200)
+        self.assertIn("tag: data.tag || 'hafibot-fall-alert'", sw_resp.get_data(as_text=True))
 
 if __name__ == '__main__':
     unittest.main()

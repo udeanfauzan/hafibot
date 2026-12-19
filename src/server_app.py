@@ -70,6 +70,15 @@ app.config.update(
 FRAME_STALE_SEC = max(0.5, _env_float('HAFIBOT_FRAME_STALE_SEC', 3.0))
 DETECTOR_STALE_SEC = max(0.5, _env_float('HAFIBOT_DETECTOR_STALE_SEC', 3.0))
 STATS_STALE_SEC = max(1.0, _env_float('HAFIBOT_STATS_STALE_SEC', 5.0))
+ROBOT_OFFLINE_PUSH_GRACE_SEC = max(
+    FRAME_STALE_SEC, _env_float('HAFIBOT_OFFLINE_PUSH_GRACE_SEC', 15.0)
+)
+ROBOT_OFFLINE_PUSH_INTERVAL_SEC = max(
+    10.0, _env_float('HAFIBOT_OFFLINE_PUSH_INTERVAL_SEC', 60.0)
+)
+ROBOT_OFFLINE_MONITOR_POLL_SEC = max(
+    1.0, _env_float('HAFIBOT_OFFLINE_MONITOR_POLL_SEC', 5.0)
+)
 SNAPSHOT_TOKEN_MAX_AGE_SEC = max(60, int(
     _env_float('HAFIBOT_SNAPSHOT_TOKEN_MAX_AGE_SEC', 300.0)
 ))
@@ -560,6 +569,16 @@ _push_send_lock = threading.Lock()
 _last_push_time = 0.0
 PUSH_COOLDOWN_SEC = 30
 
+# Separate state/timer for robot connection loss & recovery push notifications
+# so offline alerts never interfere with urgent fall-alert cooldowns.
+_robot_offline_lock = threading.Lock()
+_robot_offline_notified = False
+_robot_offline_since_monotonic = 0.0
+_robot_offline_since_wall_str = ''
+_robot_offline_last_push_monotonic = 0.0
+_robot_offline_alert_count = 0
+_robot_connection_monitor_started = False
+
 
 def _init_vapid():
     """Inisialisasi VAPID keys dari environment variables."""
@@ -642,44 +661,19 @@ def _sub_id(sub):
     return hashlib.sha256(sub.get('endpoint', '').encode()).hexdigest()[:16]
 
 
-def _send_push_notifications(incident):
-    """Kirim push notification ke semua subscriber (background thread)."""
-    global _last_push_time
-
+def _dispatch_webpush_payload(payload_dict, log_label='Push notification'):
+    """Send a JSON Web Push payload to all subscribers and prune expired ones."""
     if not HAS_WEBPUSH or not VAPID_PRIVATE_KEY:
-        return
-
-    with _push_send_lock:
-        now = time.time()
-        if now - _last_push_time < PUSH_COOLDOWN_SEC:
-            rospy.logwarn('Push fall event dilewati karena cooldown anti-duplikat')
-            return
-        _last_push_time = now
+        return 0
 
     with _push_lock:
         subs = list(_push_subscriptions)
 
     if not subs:
-        rospy.loginfo("&#128276; Fall detected tapi belum ada subscriber push notification")
-        return
+        rospy.loginfo(f"{log_label} dilewati karena belum ada subscriber push notification")
+        return 0
 
-    now_str = datetime.now().astimezone().strftime('%H:%M:%S %Z')
-    image_url = ''
-    if incident and incident.get('snapshot_filename'):
-        image_url = '/api/incidents/{}/snapshot?token={}'.format(
-            incident['id'], _snapshot_token(incident['id'])
-        )
-
-    payload = json.dumps({
-        "title": "🚨 Jatuh Terdeteksi!",
-        "body": f"Hafibot mendeteksi kejadian jatuh pada {now_str}. Segera periksa kondisi lansia.",
-        "icon": "/img/hafibot_logo.png",
-        "badge": "/img/hafibot_logo.png",
-        "image": image_url,
-        "url": "/?incident={}".format(incident['id']) if incident else "/",
-        "timestamp": now_str,
-    })
-
+    payload = json.dumps(payload_dict)
     failed_subs = []
     sent_count = 0
 
@@ -704,7 +698,6 @@ def _send_push_notifications(incident):
         except Exception as e:
             rospy.logwarn(f"⚠️ Push error: {e}")
 
-    # Hapus subscription yang expired
     if failed_subs:
         with _push_lock:
             _push_subscriptions[:] = [
@@ -713,10 +706,200 @@ def _send_push_notifications(incident):
             ]
             _save_subscriptions()
 
-    global _last_push_delivered
-    _last_push_delivered = (sent_count > 0)
     if sent_count > 0:
-        rospy.loginfo(f"&#128276; Push notification + snapshot terkirim ke {sent_count}/{len(subs)} subscriber")
+        rospy.loginfo(f"&#128276; {log_label} terkirim ke {sent_count}/{len(subs)} subscriber")
+    return sent_count
+
+
+def _format_offline_duration(seconds):
+    total_sec = max(0, int(round(float(seconds))))
+    mins, secs = divmod(total_sec, 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours} jam {mins} menit"
+    if mins > 0:
+        return f"{mins} menit {secs} detik" if secs > 0 else f"{mins} menit"
+    return f"{secs} detik"
+
+
+def _send_push_notifications(incident):
+    """Kirim push notification ke semua subscriber (background thread)."""
+    global _last_push_time, _last_push_delivered
+
+    if not HAS_WEBPUSH or not VAPID_PRIVATE_KEY:
+        return
+
+    with _push_send_lock:
+        now = time.time()
+        if now - _last_push_time < PUSH_COOLDOWN_SEC:
+            rospy.logwarn('Push fall event dilewati karena cooldown anti-duplikat')
+            return
+        _last_push_time = now
+
+    now_str = datetime.now().astimezone().strftime('%H:%M:%S %Z')
+    image_url = ''
+    if incident and incident.get('snapshot_filename'):
+        image_url = '/api/incidents/{}/snapshot?token={}'.format(
+            incident['id'], _snapshot_token(incident['id'])
+        )
+
+    payload_dict = {
+        "title": "🚨 Jatuh Terdeteksi!",
+        "body": f"Hafibot mendeteksi kejadian jatuh pada {now_str}. Segera periksa kondisi lansia.",
+        "icon": "/img/hafibot_logo.png",
+        "badge": "/img/hafibot_logo.png",
+        "image": image_url,
+        "tag": "hafibot-fall-alert",
+        "vibrate": [300, 100, 300, 100, 300],
+        "url": "/?incident={}".format(incident['id']) if incident else "/",
+        "timestamp": now_str,
+    }
+    sent_count = _dispatch_webpush_payload(payload_dict, log_label='Push notification + snapshot')
+    _last_push_delivered = (sent_count > 0)
+
+
+def _evaluate_robot_connection_monitor(now_monotonic=None):
+    """Evaluate robot link state; only active after first received robot frame.
+
+    Returns:
+      - None when no notification is due.
+      - ('offline', info_dict) on initial disconnect (after grace period) and
+        every ROBOT_OFFLINE_PUSH_INTERVAL_SEC (default 60s) while still offline.
+      - ('reconnected', info_dict) once when frames resume after an offline alert.
+    """
+    global _robot_offline_notified, _robot_offline_since_monotonic
+    global _robot_offline_since_wall_str, _robot_offline_last_push_monotonic
+    global _robot_offline_alert_count
+
+    now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+    last_frame = _current_frame_received_monotonic
+    if last_frame <= 0.0:
+        return None
+
+    age = max(0.0, now - last_frame)
+
+    with _robot_offline_lock:
+        if age <= FRAME_STALE_SEC:
+            if _robot_offline_notified:
+                offline_dur = max(0.0, now - _robot_offline_since_monotonic)
+                since_str = _robot_offline_since_wall_str
+                _robot_offline_notified = False
+                _robot_offline_since_monotonic = 0.0
+                _robot_offline_since_wall_str = ''
+                _robot_offline_last_push_monotonic = 0.0
+                _robot_offline_alert_count = 0
+                return ('reconnected', {
+                    'offline_duration_sec': offline_dur,
+                    'since_str': since_str,
+                })
+            return None
+
+        if age < ROBOT_OFFLINE_PUSH_GRACE_SEC:
+            return None
+
+        if not _robot_offline_notified:
+            _robot_offline_notified = True
+            _robot_offline_since_monotonic = last_frame
+            _robot_offline_since_wall_str = datetime.now().astimezone().strftime('%H:%M:%S %Z')
+            _robot_offline_last_push_monotonic = now
+            _robot_offline_alert_count = 1
+            return ('offline', {
+                'alert_count': 1,
+                'offline_duration_sec': age,
+                'since_str': _robot_offline_since_wall_str,
+            })
+
+        if (now - _robot_offline_last_push_monotonic) >= ROBOT_OFFLINE_PUSH_INTERVAL_SEC:
+            _robot_offline_last_push_monotonic = now
+            _robot_offline_alert_count += 1
+            return ('offline', {
+                'alert_count': _robot_offline_alert_count,
+                'offline_duration_sec': age,
+                'since_str': _robot_offline_since_wall_str,
+            })
+
+        return None
+
+
+def _send_robot_connection_push(event_type, info):
+    """Send Web Push for robot disconnect (every 1 min) or reconnect (1x)."""
+    now_str = datetime.now().astimezone().strftime('%H:%M:%S %Z')
+    dur_str = _format_offline_duration(info.get('offline_duration_sec', 0.0))
+
+    if event_type == 'offline':
+        alert_count = int(info.get('alert_count', 1))
+        payload_dict = {
+            "title": "⚠️ Koneksi Robot Hafibot Terputus!",
+            "body": (
+                f"Robot Hafibot tidak merespons selama {dur_str} "
+                f"(peringatan ke-{alert_count}, pukul {now_str}). "
+                f"Segera periksa daya atau Wi-Fi robot."
+            ),
+            "icon": "/img/hafibot_logo.png",
+            "badge": "/img/hafibot_logo.png",
+            "image": "",
+            "tag": "hafibot-robot-offline",
+            "vibrate": [200, 100, 200],
+            "url": "/",
+            "timestamp": now_str,
+        }
+        return _dispatch_webpush_payload(payload_dict, log_label=f'Push robot offline (#{alert_count})')
+
+    if event_type == 'reconnected':
+        payload_dict = {
+            "title": "✅ Robot Hafibot Terhubung Kembali",
+            "body": (
+                f"Koneksi robot Hafibot kembali normal pada {now_str} "
+                f"(sempat terputus {dur_str}). Pemantauan aktif kembali."
+            ),
+            "icon": "/img/hafibot_logo.png",
+            "badge": "/img/hafibot_logo.png",
+            "image": "",
+            "tag": "hafibot-robot-offline",
+            "vibrate": [150],
+            "url": "/",
+            "timestamp": now_str,
+        }
+        return _dispatch_webpush_payload(payload_dict, log_label='Push robot reconnected')
+
+    return 0
+
+
+def _check_robot_connection_and_notify(now_monotonic=None):
+    """Evaluate robot link status and dispatch Web Push if due."""
+    decision = _evaluate_robot_connection_monitor(now_monotonic=now_monotonic)
+    if decision is None:
+        return None
+    event_type, info = decision
+    _send_robot_connection_push(event_type, info)
+    return event_type
+
+
+def _robot_connection_monitor_loop():
+    """Background daemon loop checking robot disconnect/reconnect every few seconds."""
+    while not rospy.is_shutdown():
+        try:
+            _check_robot_connection_and_notify()
+        except Exception as exc:
+            rospy.logwarn(f"⚠️ Error pada monitor koneksi robot: {exc}")
+        time.sleep(ROBOT_OFFLINE_MONITOR_POLL_SEC)
+
+
+def _start_robot_connection_monitor():
+    global _robot_connection_monitor_started
+    with _robot_offline_lock:
+        if _robot_connection_monitor_started:
+            return
+        _robot_connection_monitor_started = True
+    threading.Thread(
+        target=_robot_connection_monitor_loop,
+        daemon=True,
+        name='robot_connection_push_monitor',
+    ).start()
+    rospy.loginfo(
+        f"  Robot Offline Push: ACTIVE (grace={ROBOT_OFFLINE_PUSH_GRACE_SEC:.0f}s, "
+        f"repeat={ROBOT_OFFLINE_PUSH_INTERVAL_SEC:.0f}s)"
+    )
 
 
 # ============================================================
@@ -3263,8 +3446,8 @@ self.addEventListener('push', (event) => {
         body: data.body,
         icon: data.icon,
         badge: data.badge,
-        vibrate: [300, 100, 300, 100, 300],
-        tag: 'hafibot-fall-alert',
+        vibrate: Array.isArray(data.vibrate) ? data.vibrate : [300, 100, 300, 100, 300],
+        tag: data.tag || 'hafibot-fall-alert',
         renotify: true,
         timestamp: Date.now(),
         data: { url: data.url },
@@ -3377,6 +3560,12 @@ def image_callback(msg, mobile_bytes=None):
             _current_frame_source_stamp = source_stamp
             _current_frame_received_monotonic = time.monotonic()
             _frame_condition.notify_all()
+        if _robot_offline_notified:
+            threading.Thread(
+                target=_check_robot_connection_and_notify,
+                daemon=True,
+                name='robot_reconnect_push',
+            ).start()
     except Exception as e:
         rospy.logwarn_throttle(2, f"Gagal membaca compressed image: {e}")
 
@@ -3639,6 +3828,7 @@ def _process_robot_frame():
     
     # 4. Latched ESTOP & Motor Command
     global reset_estop_pending
+    cmd_dist = None
     was_latched = fall_safety_latch.latched
     fall_safety_latch.observe(is_fall, pause_on_fall=True)
     if fall_safety_latch.latched:
@@ -3670,11 +3860,11 @@ def _process_robot_frame():
             robot_state = 'MANUAL_FORWARD'
         elif manual_direction == 'left':
             cmd_mode = FOLLOW
-            target_dist, target_cx, target_det = 300, 0.200, True
+            target_dist, target_cx, target_det = 300, 0.260, True
             robot_state = 'MANUAL_LEFT'
         elif manual_direction == 'right':
             cmd_mode = FOLLOW
-            target_dist, target_cx, target_det = 300, 0.800, True
+            target_dist, target_cx, target_det = 300, 0.740, True
             robot_state = 'MANUAL_RIGHT'
         elif manual_direction == 'pivot_left':
             cmd_mode = FOLLOW
@@ -3693,7 +3883,9 @@ def _process_robot_frame():
         robot_state = 'DISABLED'
         follow_forward_active = False
     elif not target_det:
-        cmd_mode = STOP
+        # Keep mode 'F' with detected=0 so Arduino distinguishes temporary pose loss
+        # (eligible for bounded pivot-overshoot recovery) from explicit STOP ('S').
+        cmd_mode = FOLLOW
         robot_state = 'NO_TARGET'
         follow_forward_active = False
     else:
@@ -3705,14 +3897,24 @@ def _process_robot_frame():
             if target_dist >= follow_start_dist_cm:
                 follow_forward_active = True
 
+        cmd_mode = FOLLOW
         if follow_forward_active:
-            cmd_mode = FOLLOW
             robot_state = 'FOLLOWING'
+            if 100 < target_dist <= 150:
+                cmd_dist = 155
         else:
-            cmd_mode = STOP
+            # In standby, keep sending real center_x so Arduino centers via pure strafe/pivot
+            # without driving forward (145 cm <= DIST_FORWARD_STOP=150). Preserve <=100 cm safety.
             robot_state = 'STANDBY_ZONE'
+            if target_dist > 100:
+                cmd_dist = 145
         
-    motor_cmd = encode_command(cmd_mode, target_dist, target_cx, target_det).decode('ascii')
+    motor_cmd = encode_command(
+        cmd_mode,
+        target_dist if cmd_dist is None else cmd_dist,
+        target_cx,
+        target_det,
+    ).decode('ascii')
     latest_motor_cmd = motor_cmd
     
     # Measure AI latency and throughput
@@ -4144,6 +4346,7 @@ def main():
     _load_incidents()
     _load_calibration()
     _load_following_distance()
+    _start_robot_connection_monitor()
     
     print('=' * 60)
     print('  HAFIBOT LAPTOP AI SERVER ACTIVE (NVIDIA GPU ACCELERATED)')

@@ -9,6 +9,7 @@ cd "$SCRIPT_DIR"
 
 SERVER_URL="${1:-http://100.86.76.95:5000}"
 RESOLUTION="${2:-640x480}"
+FALLBACK_SERVER_URL="${3:-}"
 SERVER_HOST="$(echo "$SERVER_URL" | sed -E 's|https?://([^:/]+).*|\1|')"
 
 echo "============================================================"
@@ -46,9 +47,16 @@ while ! ping -c 1 -W 2 "$SERVER_HOST" &>/dev/null; do
 done
 
 # 3. Launch Edge Agent
-echo "[3/3] Starting Jetson Edge Agent (Server: $SERVER_URL)..."
+EXTRA_ARGS=()
+if [ -n "$FALLBACK_SERVER_URL" ]; then
+    echo "[3/3] Starting Jetson Edge Agent (Primary: $SERVER_URL -> Fallback: $FALLBACK_SERVER_URL)..."
+    EXTRA_ARGS+=(--fallback-server "$FALLBACK_SERVER_URL")
+else
+    echo "[3/3] Starting Jetson Edge Agent (Server: $SERVER_URL)..."
+fi
 exec python3 scripts/jetson_edge_agent.py \
     --server "$SERVER_URL" \
     --resolution "$RESOLUTION" \
     --enable-voice \
-    --speaker-volume 1.3
+    --speaker-volume 1.3 \
+    "${EXTRA_ARGS[@]}"
